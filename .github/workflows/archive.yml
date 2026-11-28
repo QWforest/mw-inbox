@@ -1,0 +1,52 @@
+name: archive-reports
+on:
+  push:
+    paths:
+      - 'reports/**.json'
+permissions:
+  contents: write
+jobs:
+  archive:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Archive new reports
+        env:
+          ACT_TOKEN: ${{ secrets.ACTIVATIONS_TOKEN }}
+        run: |
+          set -eu
+          shopt -s nullglob
+          files=(reports/*.json)
+          if [ ${#files[@]} -eq 0 ]; then echo 'no reports'; exit 0; fi
+          for f in "${files[@]}"; do
+            base=$(basename "$f")
+            echo "archiving $base"
+            content=$(base64 -w0 "$f")
+            sha=""
+            resp=$(curl -s -H "Authorization: Bearer $ACT_TOKEN" \
+              -H 'Accept: application/vnd.github+json' \
+              -H 'User-Agent: mw-archiver' \
+              "https://api.github.com/repos/QWforest/mw-activations/contents/$base")
+            sha=$(echo "$resp" | grep -o '"sha": *"[a-f0-9]\{40\}"' | head -1 | sed 's/.*"sha": *"//;s/"//')
+            if [ -n "$sha" ]; then
+              curl -s -X PUT -H "Authorization: Bearer $ACT_TOKEN" \
+                -H 'Accept: application/vnd.github+json' -H 'User-Agent: mw-archiver' \
+                "https://api.github.com/repos/QWforest/mw-activations/contents/$base" \
+                -d "{\"message\":\"archive $base\",\"content\":\"$content\",\"sha\":\"$sha\"}" > /dev/null
+            else
+              curl -s -X PUT -H "Authorization: Bearer $ACT_TOKEN" \
+                -H 'Accept: application/vnd.github+json' -H 'User-Agent: mw-archiver' \
+                "https://api.github.com/repos/QWforest/mw-activations/contents/$base" \
+                -d "{\"message\":\"archive $base\",\"content\":\"$content\"}" > /dev/null
+            fi
+          done
+      - name: Clear inbox
+        run: |
+          set -eu
+          shopt -s nullglob
+          for f in reports/*.json; do rm -f "$f"; done
+          git config user.name 'mw-archiver'
+          git config user.email 'archiver@localhost'
+          git add -A reports || true
+          git diff --cached --quiet || git commit -m 'clear archived reports'
+          git push || true
