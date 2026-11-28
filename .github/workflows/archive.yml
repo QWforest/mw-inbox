@@ -16,6 +16,7 @@ jobs:
         run: |
           set -eu
           shopt -s nullglob
+          set -e
           files=(reports/*.json)
           if [ ${#files[@]} -eq 0 ]; then echo 'no reports'; exit 0; fi
           for f in "${files[@]}"; do
@@ -40,7 +41,11 @@ jobs:
                 -d "{\"message\":\"archive $base\",\"content\":\"$content\"}" > /dev/null
             fi
           done
+      - name: Verify archive succeeded
+        if: success()
+        run: echo 'archive step passed'
       - name: Clear inbox
+        if: success()
         run: |
           set -eu
           shopt -s nullglob
