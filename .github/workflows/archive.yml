@@ -1,49 +1,93 @@
 name: archive-reports
+
 on:
   push:
     paths:
       - 'reports/**.json'
+
 permissions:
   contents: write
+
 jobs:
   archive:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Archive new reports
+
+      - name: Verify HMAC and archive
         env:
           ACT_TOKEN: ${{ secrets.ACTIVATIONS_TOKEN }}
+          MW_HMAC_KEY: ${{ secrets.MW_HMAC_KEY }}
         run: |
           set -eu
           shopt -s nullglob
-          set -e
           files=(reports/*.json)
           if [ ${#files[@]} -eq 0 ]; then echo 'no reports'; exit 0; fi
+
+          if [ -z "${MW_HMAC_KEY:-}" ]; then
+            echo "::error::MW_HMAC_KEY secret is not configured"
+            exit 1
+          fi
+
+          good=0
+          bad=0
           for f in "${files[@]}"; do
             base=$(basename "$f")
-            echo "archiving $base"
+            echo "--- checking $base"
+
+            # Recompute the client's canonical string: sorted keys, sig omitted,
+            # joined as k=v&k=v.
+            calc=$(python3 - "$f" "$MW_HMAC_KEY" <<'PY'
+import hashlib, hmac, json, sys
+
+path, key = sys.argv[1], sys.argv[2]
+with open(path, 'r', encoding='utf-8') as fh:
+    obj = json.load(fh)
+
+sig = obj.get('sig', '')
+items = sorted((k, v) for k, v in obj.items() if k != 'sig')
+canon = '&'.join('%s=%s' % (k, v) for k, v in items)
+
+want = hmac.new(bytes.fromhex(key), canon.encode('utf-8'), hashlib.sha256).hexdigest()
+print('OK' if hmac.compare_digest(want, sig) else 'BAD')
+PY
+)
+            if [ "$calc" != "OK" ]; then
+              echo "::warning::signature mismatch for $base, dropping"
+              bad=$((bad+1))
+              continue
+            fi
+            good=$((good+1))
+
             content=$(base64 -w0 "$f")
-            sha=""
             resp=$(curl -s -H "Authorization: Bearer $ACT_TOKEN" \
               -H 'Accept: application/vnd.github+json' \
               -H 'User-Agent: mw-archiver' \
               "https://api.github.com/repos/QWforest/mw-activations/contents/$base")
             sha=$(echo "$resp" | grep -o '"sha": *"[a-f0-9]\{40\}"' | head -1 | sed 's/.*"sha": *"//;s/"//')
+
             if [ -n "$sha" ]; then
-              curl -s -X PUT -H "Authorization: Bearer $ACT_TOKEN" \
+              code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT \
+                -H "Authorization: Bearer $ACT_TOKEN" \
                 -H 'Accept: application/vnd.github+json' -H 'User-Agent: mw-archiver' \
                 "https://api.github.com/repos/QWforest/mw-activations/contents/$base" \
-                -d "{\"message\":\"archive $base\",\"content\":\"$content\",\"sha\":\"$sha\"}" > /dev/null
+                -d "{\"message\":\"archive $base\",\"content\":\"$content\",\"sha\":\"$sha\"}")
             else
-              curl -s -X PUT -H "Authorization: Bearer $ACT_TOKEN" \
+              code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT \
+                -H "Authorization: Bearer $ACT_TOKEN" \
                 -H 'Accept: application/vnd.github+json' -H 'User-Agent: mw-archiver' \
                 "https://api.github.com/repos/QWforest/mw-activations/contents/$base" \
-                -d "{\"message\":\"archive $base\",\"content\":\"$content\"}" > /dev/null
+                -d "{\"message\":\"archive $base\",\"content\":\"$content\"}")
             fi
+            echo "upload $base -> HTTP $code"
+            case "$code" in
+              200|201) ;;
+              *) echo "::error::upload failed for $base"; exit 1 ;;
+            esac
           done
-      - name: Verify archive succeeded
-        if: success()
-        run: echo 'archive step passed'
+
+          echo "verified=$good rejected=$bad"
+
       - name: Clear inbox
         if: success()
         run: |
